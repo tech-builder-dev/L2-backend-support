@@ -247,6 +247,36 @@ flowchart LR
 | **Prompt injection** | Tool results are wrapped and labelled as data. The agent has no write tools, so even a successful injection cannot cause a change. |
 | **Plugins** | Must declare `read_only = True` and receive the gate's HTTP client, not a raw one. |
 
+### 5.1 Defense in depth: how "GET only" is guaranteed
+
+No single check is trusted on its own. A write request would have to get past every layer:
+
+```mermaid
+flowchart TD
+    l1["1. Tool generation<br/>non-GET operations are dropped, so<br/>write endpoints never become tools"]
+    l2["2. URL construction<br/>the LLM supplies parameters only; code builds<br/>the URL from the configured base URL + spec path"]
+    l3["3. Read-only client<br/>the client given to tools has only get()"]
+    l4["4. Gate check<br/>method and path checked against the<br/>allow-list on every request"]
+    l5["5. CI security tests<br/>write calls and off-list URLs<br/>must always be rejected"]
+    l6["6. Backend credentials (team side)<br/>a read-only token or service account"]
+    l1 --> l2 --> l3 --> l4 --> l5 --> l6
+```
+
+```python
+class ReadOnlyClient:
+    """The only HTTP client tools receive. There is deliberately no post/put/patch/delete."""
+
+    async def get(self, api: str, path_template: str, params: dict) -> Response:
+        url = self._build_url(api, path_template, params)   # base URL from config, never from the LLM
+        gate.check(api=api, method="GET", path=path_template)
+        response = await self._http.get(url, timeout=self.timeout)
+        return gate.process(response)                       # size limit, masking, audit
+```
+
+Layer 6 is outside the tool and is the strongest guarantee: the README asks teams to issue a read-only token, so even a bug in this code cannot write.
+
+**Caveat:** a badly designed GET endpoint can still have side effects (for example `GET /orders/{id}/retry`). The allow-list exists so teams expose only endpoints they have reviewed.
+
 ---
 
 ## 6. Tools
@@ -324,13 +354,59 @@ flowchart TD
 
 Money uses `Decimal`, never floating point. The LLM receives the findings and explains them; it never adds up amounts itself.
 
-### 6.5 `search_code`
+### 6.5 Code investigation: `search_code` and `read_code`
 
-Searches a local clone of the repository: keyword and regex search first, then the surrounding code of the best matches. It returns file paths and line numbers so answers can cite them. The clone can be refreshed with `git pull` on a schedule.
+The agent does not scan the whole codebase. It looks for the specific place that explains the data, the way an engineer would:
+
+```mermaid
+flowchart TD
+    data["API data: order 12345 is ON_HOLD"] --> search["search_code('ON_HOLD')<br/>find where the status is set"]
+    search --> read["read_code(file, lines)<br/>read the surrounding function"]
+    read --> cond["Extract the condition<br/>if customer.contactNumber == null"]
+    cond --> cmp{"Does the data meet<br/>the condition?"}
+    cmp -- yes --> exp["Expected behaviour<br/>cite file and line"]
+    cmp -- "no code path matches" --> bug["Possible bug<br/>cite the code that should have applied"]
+```
+
+| Tool | What it does |
+|---|---|
+| `search_code(query)` | Keyword and regex search (ripgrep) over a local clone; returns file paths, line numbers and short excerpts |
+| `read_code(file, start, end)` | Returns a bounded range of lines around a match |
+| `find_definition(symbol)` | Optional symbol index (tree-sitter) to jump to where a function, enum or constant is defined |
+
+- **Deployed version, not main.** The clone is checked out at the version running in production (a configured tag, commit, or a version read from a `/version` API), so the code matches the behaviour being investigated.
+- **Bounded excerpts.** Only small ranges of code are sent to the LLM, never whole files or the repo.
+- **Privacy.** Code excerpts go to the LLM provider. Teams that cannot allow this use a self-hosted model or turn code search off (`code.enabled: false`).
+- **Refresh.** The clone is updated with `git fetch` on a schedule, or when the deployed version changes.
 
 ### 6.6 `search_docs`
 
 Hybrid search over the docs index (see [section 7](#7-knowledge-runbooks-and-docs)). It returns the top passages with their source file and heading.
+
+### 6.7 Verdicts: how "correct" is decided
+
+The LLM never decides what is correct from its own opinion. Every verdict must point to a source of truth that the team controls:
+
+| Source of truth | Example | Verdict |
+|---|---|---|
+| Runbook rule | "ON_HOLD with no contact number is expected" | **Expected** |
+| Timeline or reconciliation rule | "Packed within 1 business day" failed by 2 days | **Rule broken**: diagnose the first violation |
+| Code path | The condition that sets the status does or does not match the data | **Expected**, or **possible bug** |
+| Nothing matches | No runbook, rule or code path explains the data | **Unexplained**: hand over to a human |
+
+```mermaid
+flowchart TD
+    q(["Investigation results"]) --> rb{"A runbook rule<br/>explains it?"}
+    rb -- yes --> e1["Expected<br/>cite the runbook"]
+    rb -- no --> rules{"A timeline or<br/>reconciliation rule fails?"}
+    rules -- yes --> d1["Rule broken<br/>explain the first violation"]
+    rules -- no --> code{"A code path<br/>explains it?"}
+    code -- matches --> e2["Expected<br/>cite file and line"]
+    code -- contradicts --> b1["Possible bug<br/>cite the code"]
+    code -- "nothing found" --> h1["Unexplained<br/>hand over; log a runbook gap"]
+```
+
+The answer always states which verdict was reached and on what evidence. "Unexplained" is a valid, useful outcome: it feeds the feedback loop in [section 7.4](#74-keeping-runbooks-and-rules-accurate).
 
 ---
 
@@ -361,7 +437,81 @@ flowchart LR
 
 `search_docs` runs keyword (BM25) and vector search, merges the results with reciprocal rank fusion, and returns the top passages. Keyword search matters for support questions because they contain exact identifiers, error codes and status names that vector search alone often misses.
 
-The index is an embedded store in the data folder (for example LanceDB or SQLite with a vector extension), so no separate service is needed.
+### 7.3 Vector store and embeddings
+
+**There is no vector database to spin up.** The default store is *embedded*: a library inside the Python process (LanceDB, or SQLite with the sqlite-vec extension) that keeps its files in the data folder, the same way SQLite works.
+
+| Question | Answer |
+|---|---|
+| Where is it hosted? | Inside the tool's own container, on its data volume, on the team's infrastructure. Data never leaves it except to the embedding provider, if a hosted one is chosen. |
+| How big can it get? | Tens of thousands of chunks (thousands of documents) fit comfortably on a small machine. |
+| Which embedding model? | Configurable: a hosted API, or a local model through Ollama so nothing leaves the network. |
+| What if a team outgrows it? | The `VectorStore` interface has adapters for Postgres + pgvector and Qdrant, hosted by the team. Switching is a config change. |
+| What if the embedding model changes? | Vectors from different models cannot be mixed, so `l2support index --rebuild` re-embeds everything. The index records which model built it and refuses to mix. |
+
+```mermaid
+flowchart LR
+    idx["Indexer / search_docs"] --> vs{{"VectorStore interface"}}
+    vs --> emb["Embedded (default)<br/>LanceDB or sqlite-vec<br/>files in the data volume"]
+    vs --> pg["Postgres + pgvector<br/>(team-hosted)"]
+    vs --> qd["Qdrant<br/>(team-hosted)"]
+```
+
+### 7.4 Keeping runbooks and rules accurate
+
+Runbooks and rules will not be right the first time. The tool is designed to improve them from real use, with a human approving every change.
+
+```mermaid
+flowchart LR
+    ask["Question"] --> ans["Answer"]
+    ans --> fb{"Outcome"}
+    fb -- "helpful" --> ok["Log: runbook confirmed"]
+    fb -- "not helpful,<br/>or unexplained" --> gap["Log a runbook gap"]
+    gap --> human["Engineer answers<br/>in the thread"]
+    human --> draft["'Save as runbook' button:<br/>the agent drafts a runbook<br/>from the thread"]
+    draft --> review["Human reviews and edits<br/>(PR to the runbooks repo)"]
+    review --> live["Merged runbook<br/>used from the next question"]
+    review --> evalcase["Thread saved as an<br/>eval scenario"]
+    evalcase --> ci["Regression check<br/>on every change"]
+```
+
+| Mechanism | What it does |
+|---|---|
+| **Gap log** | Every "unexplained" verdict and every not-helpful vote is recorded with the question and the evidence gathered. |
+| **Save as runbook** | One click on a resolved thread: the agent drafts a runbook from the engineer's explanation. The draft is posted for review; it is never applied automatically. |
+| **Runbooks in git** | Runbooks live in a git repo, so every change is reviewed, versioned and reversible. (v0.2: the tool opens the pull request itself.) |
+| **Corrections become tests** | A corrected answer is saved as an eval scenario, so the same mistake cannot silently return. |
+| **Rule health** | `l2support rules test --since 7d` replays a timeline or reconciliation rule against recent data and reports how often it fires. A rule that fails for 40% of orders probably has the wrong threshold, not 40% broken orders. |
+| **Ownership and staleness** | Each runbook has front matter with an `owner` and `reviewed` date. Runbooks that are cited in wrong answers, or not reviewed for 90 days, are flagged. |
+| **Weekly digest** (v0.2) | A Slack summary for runbook owners: top unexplained questions, not-helpful answers, failing or noisy rules, stale runbooks. |
+
+```markdown
+---
+owner: "@order-team"
+reviewed: 2026-11-20
+applies-to: [ON_HOLD]
+---
+# Order is ON_HOLD
+...
+```
+
+### 7.5 Reducing setup work
+
+Teams do not need to write runbooks or rules before getting value.
+
+| Stage | What the team does | What works |
+|---|---|---|
+| **Day 1 (about an hour)** | Add API spec URLs, the repo path and Slack tokens. No runbooks, no rules. | The agent answers from API data, code and docs. More answers end as "unexplained", which seeds the gap log. |
+| **Week 1** | Run `l2support bootstrap` and review its drafts. | Starter runbooks for the most common states. |
+| **Weeks 2 to 4** | Click "Save as runbook" on resolved threads; add rules only for the "why was it late" questions people actually ask. | Coverage grows from real questions, not guesses. |
+
+`l2support bootstrap` (v0.2) drafts starter material from what the team already has:
+
+- **Status runbooks:** reads status enums from the OpenAPI specs, finds where each status is set in code, and drafts one runbook per status ("ON_HOLD is set when...").
+- **Existing docs:** extracts troubleshooting steps from the docs folder into runbook drafts.
+- **Rule thresholds:** `l2support rules suggest` measures typical durations between audit-log events (for example the 95th percentile from PAYMENT_CONFIRMED to PACKED) and proposes thresholds.
+
+Everything bootstrap produces is a draft for review; nothing becomes active without a human merge. Time estimates above are targets for the design, not measured results.
 
 ---
 
@@ -384,6 +534,37 @@ flowchart TD
 - Secrets come only from environment variables, referenced by name in config (for example `token-env: ORDERS_API_TOKEN`), and are never written to logs.
 - `l2support verify` runs the same steps without starting the bot and reports every problem at once.
 
+### 8.1 LLM and embedding providers
+
+Each team chooses its own provider, model and key. The chat model and the embedding model are configured separately and can come from different providers.
+
+```yaml
+llm:
+  provider: openai            # anthropic | openai | azure-openai | bedrock | ollama
+  model: gpt-4.1
+  api-key-env: OPENAI_API_KEY # the key itself is only ever read from the environment
+  base-url: null              # Ollama, or an internal LLM gateway
+embeddings:
+  provider: ollama
+  model: nomic-embed-text
+  base-url: http://ollama:11434
+```
+
+```mermaid
+flowchart LR
+    agent["Agent loop"] --> iface{{"LLMProvider interface<br/>complete(messages, tools)<br/>count_tokens(messages)"}}
+    iface --> lib["Multi-provider library<br/>(LiteLLM or Pydantic AI)"]
+    lib --> a["Anthropic"]
+    lib --> o["OpenAI / Azure OpenAI"]
+    lib --> b["AWS Bedrock"]
+    lib --> ol["Ollama<br/>(self-hosted)"]
+    lib --> gw["Internal LLM gateway"]
+```
+
+- The project does not hand-write an integration per provider: a maintained multi-provider library sits behind a small internal interface, so the library can be swapped without touching the agent.
+- Providers differ in tool-calling quality; small local models are noticeably weaker at choosing and chaining tools. `l2support eval` lets a team measure the model it chose before relying on it.
+- Token usage and cost are tracked per provider for the daily cost limit.
+
 ---
 
 ## 9. State and storage
@@ -397,6 +578,7 @@ All state lives in one data folder, so the service is easy to back up, move or r
 | Docs index (chunks, vectors, keyword index, file hashes) | Embedded index | Until rebuilt |
 | Audit log | Append-only JSON Lines file | Kept; rotate with your log tooling |
 | Feedback (helpful / not helpful) | SQLite | Kept |
+| Runbook gap log and runbook drafts | SQLite | Until resolved |
 | Usage and cost counters | SQLite | Rolling 30 days |
 
 No customer data is stored beyond what is in the masked audit log and thread context.
@@ -414,6 +596,7 @@ No customer data is stored beyond what is in the masked audit log and thread con
 | API request timeout | 10 s | One slow service cannot block the answer |
 | Response size per tool call | 50 KB after masking | Protects the context window |
 | Concurrent investigations | 4 | Protects backend APIs and cost |
+| Code excerpt per read | 200 lines | Keeps code sent to the LLM small |
 | Questions per channel per minute | 10 | Prevents floods |
 | Daily LLM spend | Configurable | Hard cost ceiling |
 
@@ -478,6 +661,7 @@ flowchart LR
 | **Chat channel** | Implement the `Channel` interface (receive `Question`, send `Answer`) | Microsoft Teams, a web chat page |
 | **LLM provider** | Implement the `LLMProvider` interface | Another hosted or local model |
 | **Docs source** | Implement the `DocsSource` interface (list files, read content) | Confluence or Notion export |
+| **Vector store** | Implement the `VectorStore` interface | Postgres + pgvector, Qdrant |
 | **Masking rule** | Regex or JSON path in config, or a custom `Masker` class | An internal customer ID format |
 
 ```mermaid
@@ -519,6 +703,15 @@ classDiagram
     AgentTool <|-- PluginTool
     DocsSource <|.. FolderSource
     DocsSource <|.. GitSource
+    class VectorStore {
+        <<interface>>
+        +upsert(chunks)
+        +delete(file_id)
+        +search(query_vector, k)
+    }
+    VectorStore <|.. EmbeddedStore
+    VectorStore <|.. PgVectorStore
+    VectorStore <|.. QdrantStore
 ```
 
 ---
@@ -549,7 +742,7 @@ src/l2support/
 │   ├── openapi.py          # tool generation from specs
 │   ├── timeline/           # rules parser, calendar, evaluator
 │   ├── reconcile.py
-│   ├── code_search.py
+│   ├── code/               # search_code, read_code, find_definition, version checkout
 │   └── docs_search.py
 ├── security/
 │   ├── gate.py             # the single outbound path
@@ -561,7 +754,9 @@ src/l2support/
 │   ├── runbooks.py
 │   ├── indexer.py
 │   ├── sources.py          # DocsSource implementations
-│   └── store.py            # embedded keyword + vector index
+│   ├── store/              # VectorStore: embedded (default), pgvector, qdrant
+│   ├── feedback.py         # gap log, runbook drafts, staleness
+│   └── bootstrap.py        # starter runbooks and rule suggestions
 ├── storage/
 │   └── sqlite.py           # threads, events, feedback, usage
 ├── evals/
@@ -594,6 +789,10 @@ Evals check behaviour, not exact wording: which tools must be called, what the a
 | Agent design | One agent with tools | Multi-agent orchestration | Simpler to debug, test and explain; enough for single-question investigations |
 | Slack connection | Socket Mode | HTTP events endpoint | No public URL or inbound firewall change, which suits corporate networks |
 | Docs retrieval | Agent-driven hybrid search | Fixed top-k passages in every prompt | Searches only when needed; keyword search catches exact IDs and codes |
+| Vector store | Embedded by default, pluggable | Require a hosted vector DB | Nothing to run on day one; teams that outgrow it switch by config |
+| What is "correct" | Must cite a runbook, rule or code path | Let the LLM judge | Verdicts are explainable and owned by the team, not the model |
+| Runbook updates | Human-reviewed drafts from real threads | Auto-learn from conversations | Wrong knowledge applied silently is worse than no knowledge |
+| LLM choice | Team-configured, behind one interface | Fixed provider | Companies have approved-provider lists; some require self-hosting |
 | Storage | SQLite + embedded index | Postgres, Redis, a hosted vector DB | Zero extra infrastructure; enough for team scale |
 | Language | Python | Java (Spring AI) | Fastest to install and run; strongest LLM tooling ecosystem; integration is over HTTP, so the backends' language does not matter |
 | Routine tasks | Phase 2 | Include in v0.1 | Keeps v0.1 focused on investigations; scheduled checks run in code and call the agent only for what they flag |
