@@ -100,7 +100,23 @@ Optional: `timelines` and `reconciliation` rules, masking patterns and limits. S
 - **GET only, enforced in layers:** write endpoints are never turned into tools; the LLM supplies parameters but never URLs; the HTTP client has no write methods; the gate checks every request; CI tests try to break all of this.
 - **Use a read-only API token.** That is the strongest guarantee, because it holds even if our code has a bug.
 - **Allow-list:** the agent sees only the endpoints you `include`. Review them for GET endpoints with side effects.
-- **Masking:** emails, phone numbers, card and ID numbers are masked before anything reaches the LLM.
+- **Configurable masking** before anything reaches the LLM, the docs index or the logs:
+  - **What:** built-in detectors (email, phone, card, country ID packs), plus your own field paths, regex patterns, `x-pii` annotations in your OpenAPI spec, or a plugin for your company's DLP service.
+  - **How:** `redact`, `partial` (`****4821`), `pseudonymise` (`<customer_1>`, so the agent can link records without seeing the value), or `drop`.
+  - **Strict mode:** `mode: allow-list` masks every field you haven't marked safe.
+  - **Check it:** `l2support masking scan` flags fields that look sensitive but aren't masked yet.
+
+  ```yaml
+  security:
+    masking:
+      detectors: [email, phone, card]
+      country-packs: [IN]
+      fields:
+        - {path: "*.dateOfBirth", strategy: redact}
+        - {path: "*.taxId",       strategy: partial}
+      patterns:
+        - {name: customer-id, regex: "CUST-\\d{8}", strategy: pseudonymise}
+  ```
 - **Audit log:** every question, tool call and answer, with who asked.
 - **Private option:** with Ollama, no data or code leaves your network. Code search can also be turned off.
 
@@ -154,6 +170,7 @@ Interfaces are also provided for chat channels, LLM providers, docs sources and 
 | `l2support index [--rebuild]` | Index docs |
 | `l2support eval` | Run regression scenarios |
 | `l2support rules test --since 7d` | Check how often each rule fires |
+| `l2support masking scan` | Find sensitive-looking fields that aren't masked yet |
 
 ## Roadmap
 
