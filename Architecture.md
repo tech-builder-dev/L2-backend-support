@@ -241,7 +241,7 @@ flowchart LR
 |---|---|
 | **GET only** | The HTTP client used by tools exposes only `get()`. Spec operations with other methods are dropped when tools are generated. |
 | **Allow-list** | `include` patterns per API. Endpoints outside the list are never turned into tools, and requests to them are rejected at the gate as well. |
-| **Masking** | Applied to every response before it reaches the LLM or the logs. Built-in detectors (email, phone, card numbers, ID numbers) plus custom regexes and JSON paths from config. |
+| **Masking** | Applied to every response, code excerpt and doc chunk before it reaches the LLM, the index or the logs. Fully configurable: see [5.2](#52-configurable-masking). |
 | **Response limits** | Timeouts, a maximum response size, and truncation, so one large response cannot flood the context. |
 | **Audit log** | An append-only JSON Lines file: who asked, the question, every tool call with its parameters, the response size, and the final answer. |
 | **Prompt injection** | Tool results are wrapped and labelled as data. The agent has no write tools, so even a successful injection cannot cause a change. |
@@ -276,6 +276,78 @@ class ReadOnlyClient:
 Layer 6 is outside the tool and is the strongest guarantee: the README asks teams to issue a read-only token, so even a bug in this code cannot write.
 
 **Caveat:** a badly designed GET endpoint can still have side effects (for example `GET /orders/{id}/retry`). The allow-list exists so teams expose only endpoints they have reviewed.
+
+### 5.2 Configurable masking
+
+Every application has its own sensitive data, so masking is not a fixed list. Teams combine five ways of saying what is sensitive, and choose how each value is masked.
+
+**What is sensitive**
+
+| Layer | How it works | Best for |
+|---|---|---|
+| **1. Built-in detectors** | Pattern detectors that can each be turned on or off: email, phone, card number (Luhn-checked), IBAN, IP address, plus country packs (for example India: PAN, Aadhaar; US: SSN) | Values that look the same everywhere |
+| **2. Field rules** | Match JSON field names or paths, globally or per API: `*.dateOfBirth`, `customer.taxId`, `bank*.accountNumber` | Application-specific fields; more reliable than regex |
+| **3. Custom patterns** | Named regexes for internal formats: `CUST-\d{8}`, an employee ID | Internal identifiers that appear inside free text |
+| **4. OpenAPI annotations** | Mark fields once in the spec, for example `x-pii: true` or `x-l2-mask: partial`; standard `format: email` is also recognised | Teams that own their specs: masking travels with the API |
+| **5. Custom masker plugin** | A Python `Masker` class, for example one that calls the company's DLP service | Organisations with an existing data-protection service |
+
+**How a value is masked**
+
+| Strategy | Example output | When to use |
+|---|---|---|
+| `redact` | `[REDACTED]` | The agent never needs the value |
+| `partial` | `****4821` | Humans recognise it; the agent does not need the full value |
+| `pseudonymise` | `<customer_email_1>` | The agent must notice that two responses refer to the same value (same customer, same account) without seeing it |
+| `drop` | field removed | The field is irrelevant and large |
+| `keep` | unchanged | Explicitly allowed, overriding a broader rule |
+
+Pseudonyms are consistent within one investigation and are mapped back only inside the tool, never sent to the LLM.
+
+**Strict mode (default deny).** For highly sensitive applications, `mode: allow-list` masks every field except the ones listed as safe. A new field added to an API is then masked until someone reviews it.
+
+```yaml
+security:
+  masking:
+    mode: deny-list                 # deny-list (default) | allow-list (strict)
+    detectors: [email, phone, card, iban, ip]
+    country-packs: [IN]             # PAN, Aadhaar
+    default-strategy: redact
+    fields:
+      - {path: "*.dateOfBirth",      strategy: redact}
+      - {path: "*.taxId",            strategy: partial}
+      - {path: "customer.email",     strategy: pseudonymise}
+      - {path: "*.bankAccountNumber", strategy: partial}
+    patterns:
+      - {name: customer-id, regex: "CUST-\\d{8}", strategy: pseudonymise}
+    use-openapi-annotations: true
+    plugins: [plugins/company_dlp.py]
+  apis:
+    payroll:                        # per-API override
+      masking: {mode: allow-list, allow: [id, status, dueDate, paidAt, amount]}
+```
+
+**Where masking is applied**
+
+```mermaid
+flowchart LR
+    api["API responses"] --> m["Masking engine"]
+    code["Code excerpts<br/>(secret scanner:<br/>keys, tokens, passwords)"] --> m
+    docs["Docs chunks<br/>(masked before embedding)"] --> m
+    m --> llm["LLM provider"]
+    m --> audit["Audit log"]
+    m --> idx["Docs index"]
+```
+
+- **Docs are masked before embedding**, because a hosted embedding provider also receives the text.
+- **Code excerpts pass a secret scanner** (API keys, tokens, passwords, connection strings) in addition to the masking rules.
+- **The audit log stores masked data only**, so the log is never a new place where sensitive data collects.
+- **Answers in Slack contain masked values** by default. Showing real values to users (`rehydrate-in-answers: true`) is off by default, because Slack itself may not be an approved place for that data.
+
+**Checking that masking works**
+
+- `l2support masking scan --api orders` calls allow-listed endpoints, samples the responses, and lists fields that look sensitive but are not yet masked, for a human to review.
+- `l2support masking test --api orders --sample` shows a response before and after masking.
+- A CI check runs the eval scenarios and fails if any detector finds an unmasked value in what was sent to the LLM.
 
 ---
 
@@ -662,7 +734,7 @@ flowchart LR
 | **LLM provider** | Implement the `LLMProvider` interface | Another hosted or local model |
 | **Docs source** | Implement the `DocsSource` interface (list files, read content) | Confluence or Notion export |
 | **Vector store** | Implement the `VectorStore` interface | Postgres + pgvector, Qdrant |
-| **Masking rule** | Regex or JSON path in config, or a custom `Masker` class | An internal customer ID format |
+| **Masking rule** | Field path, regex or OpenAPI annotation in config, or a custom `Masker` class | An internal customer ID format, a company DLP service |
 
 ```mermaid
 classDiagram
